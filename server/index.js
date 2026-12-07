@@ -10,6 +10,7 @@ import path from 'node:path';
 import { createDatabase, normalizeDatabaseConfig } from './database.js';
 import { inspectDataSource } from './data-source.js';
 import { importCsvToDatabase, listCsvTables, listDatabaseTables, inspectCsvTable, convertCsvTableToDatabase, deleteStoredTable } from './csv-import.js';
+import { buildAuthUrl, accessTokenFromRefresh, downloadDriveFile, downloadPublicSheet, downloadSheetTab, exchangeCode, isGoogleConfigured, listDriveFiles, listSpreadsheetTabs, parseSpreadsheetId } from './google-drive.js';
 import multer from 'multer';
 import { fileURLToPath } from 'node:url';
 
@@ -612,6 +613,277 @@ app.post('/api/data-sources/csv/:table/convert', authenticate, async (req, res) 
     res.json({ ok: true, ...result });
   } catch (error) {
     res.status(400).json({ error: error.message || 'Failed to convert CSV table to database.' });
+  }
+});
+
+// Google Drive settings: values saved in Admin settings win; otherwise the .env variables are used.
+const googleStates = new Map(); // OAuth state -> { userId, expires }; kept in memory, expires after 10 minutes
+
+function googleEnvSettings() {
+  return {
+    clientId: process.env.GOOGLE_CLIENT_ID?.trim() || '',
+    clientSecret: process.env.GOOGLE_CLIENT_SECRET?.trim() || '',
+    redirectUri: process.env.GOOGLE_REDIRECT_URI?.trim() || '',
+  };
+}
+
+function googleSource() {
+  if (store.settings.google?.clientId) return 'app';
+  return googleEnvSettings().clientId ? 'env' : 'none';
+}
+
+function effectiveGoogleConfig() {
+  if (googleSource() === 'app') {
+    const saved = store.settings.google;
+    return { clientId: saved.clientId, clientSecret: decryptSecret(saved.clientSecret), redirectUri: saved.redirectUri };
+  }
+  return googleEnvSettings();
+}
+
+function googleAdminState(req) {
+  const cfg = effectiveGoogleConfig();
+  return {
+    configured: isGoogleConfigured(cfg),
+    source: googleSource(),
+    clientId: cfg.clientId,
+    clientSecretSaved: Boolean(cfg.clientSecret),
+    redirectUri: cfg.redirectUri,
+    suggestedRedirectUri: `${req.protocol}://${req.get('host')}/api/google/callback`,
+  };
+}
+
+app.get('/api/admin/google', authenticate, superuserOnly, (req, res) => {
+  try { res.json(googleAdminState(req)); }
+  catch { res.status(500).json({ error: 'Could not read the saved Google client secret. Check ENCRYPTION_KEY or enter it again.' }); }
+});
+
+app.put('/api/admin/google', authenticate, superuserOnly, async (req, res) => {
+  const { clientId, clientSecret, redirectUri } = req.body || {};
+  const id = typeof clientId === 'string' ? clientId.trim() : '';
+  const uri = typeof redirectUri === 'string' ? redirectUri.trim() : '';
+  const newSecret = typeof clientSecret === 'string' ? clientSecret.trim() : '';
+  if (!/^[A-Za-z0-9._-]{8,200}\.apps\.googleusercontent\.com$/.test(id)) {
+    return res.status(400).json({ error: 'Enter a valid Google client ID (it ends with .apps.googleusercontent.com).' });
+  }
+  if (newSecret.length > 300) return res.status(400).json({ error: 'The client secret is too long.' });
+  let parsed;
+  try { parsed = new URL(uri); } catch { parsed = null; }
+  if (!parsed || !['http:', 'https:'].includes(parsed.protocol) || !parsed.pathname.endsWith('/api/google/callback')) {
+    return res.status(400).json({ error: 'The redirect URI must be http(s)://<your-address>/api/google/callback.' });
+  }
+  const existing = store.settings.google?.clientSecret;
+  if (!newSecret && !existing) return res.status(400).json({ error: 'Enter the Google client secret.' });
+  try {
+    store.settings.google = {
+      clientId: id,
+      clientSecret: newSecret ? encryptSecret(newSecret) : existing,
+      redirectUri: uri,
+      updatedAt: new Date().toISOString(),
+    };
+    await saveStore();
+    res.json({ ok: true, ...googleAdminState(req) });
+  } catch (error) {
+    res.status(500).json({ error: error.message || 'Could not save Google settings.' });
+  }
+});
+
+app.delete('/api/admin/google', authenticate, superuserOnly, async (req, res) => {
+  delete store.settings.google;
+  await saveStore();
+  res.json({ ok: true, ...googleAdminState(req) });
+});
+
+// Google Drive routes
+
+function googleResultPage(ok, message) {
+  const safe = JSON.stringify({ type: 'google-drive', ok });
+  return `<!doctype html><html><head><meta charset="utf-8"><title>Google Drive</title></head><body style="font-family:sans-serif;padding:24px"><p>${ok ? 'Google Drive connected. You can close this window.' : message}</p><script>try{window.opener&&window.opener.postMessage(${safe},window.location.origin)}catch(e){}setTimeout(function(){window.close()},1200);</script></body></html>`;
+}
+
+function googleRefreshToken(userId) {
+  const saved = store.googleDrive?.[userId]?.refreshToken;
+  return saved ? decryptSecret(saved) : '';
+}
+
+async function googleAccessToken(req) {
+  const refreshToken = googleRefreshToken(req.user.id);
+  if (!refreshToken) throw Object.assign(new Error('Connect Google Drive first.'), { status: 401 });
+  return accessTokenFromRefresh(effectiveGoogleConfig(), refreshToken);
+}
+
+app.get('/api/google/status', authenticate, (req, res) => {
+  res.json({ configured: isGoogleConfigured(effectiveGoogleConfig()), connected: Boolean(googleRefreshToken(req.user.id)) });
+});
+
+app.get('/api/google/auth', authenticate, (req, res) => {
+  const cfg = effectiveGoogleConfig();
+  if (!isGoogleConfigured(cfg)) return res.status(503).send(googleResultPage(false, 'Google Drive is not set up yet. An administrator must enter the Google client settings in Admin settings.'));
+  for (const [key, entry] of googleStates) if (entry.expires < Date.now()) googleStates.delete(key);
+  const state = randomBytes(24).toString('hex');
+  googleStates.set(state, { userId: req.user.id, expires: Date.now() + 10 * 60 * 1000 });
+  res.redirect(buildAuthUrl(cfg, state));
+});
+
+app.get('/api/google/callback', async (req, res) => {
+  const { code, state, error } = req.query;
+  const entry = typeof state === 'string' ? googleStates.get(state) : null;
+  if (typeof state === 'string') googleStates.delete(state);
+  if (error || typeof code !== 'string' || !entry || entry.expires < Date.now()) {
+    return res.status(400).send(googleResultPage(false, 'Google sign-in was cancelled or expired. Close this window and try again.'));
+  }
+  try {
+    const tokens = await exchangeCode(effectiveGoogleConfig(), code);
+    if (!tokens.refresh_token) {
+      return res.status(400).send(googleResultPage(false, 'Google did not return a refresh token. Remove this app from your Google Account permissions and try again.'));
+    }
+    store.googleDrive ||= {};
+    store.googleDrive[entry.userId] = { refreshToken: encryptSecret(tokens.refresh_token), connectedAt: new Date().toISOString() };
+    await saveStore();
+    res.send(googleResultPage(true));
+  } catch (err) {
+    res.status(400).send(googleResultPage(false, err.message || 'Google sign-in failed.'));
+  }
+});
+
+app.delete('/api/google/connection', authenticate, async (req, res) => {
+  if (store.googleDrive?.[req.user.id]) {
+    delete store.googleDrive[req.user.id];
+    await saveStore();
+  }
+  res.json({ ok: true });
+});
+
+app.get('/api/google/files', authenticate, async (req, res) => {
+  try {
+    const files = await listDriveFiles(await googleAccessToken(req));
+    res.json({ ok: true, files });
+  } catch (error) {
+    res.status(error.status || 400).json({ error: error.message || 'Failed to list Google Drive files.' });
+  }
+});
+
+app.post('/api/google/import', authenticate, async (req, res) => {
+  try {
+    const fileId = req.body?.fileId;
+    if (typeof fileId !== 'string' || !/^[A-Za-z0-9_-]{10,200}$/.test(fileId)) {
+      return res.status(400).json({ error: 'Choose a file from Google Drive.' });
+    }
+    const { name, buffer } = await downloadDriveFile(await googleAccessToken(req), fileId);
+    const result = await importCsvToDatabase(database, name, buffer);
+    res.json({ ok: true, ...result });
+  } catch (error) {
+    res.status(error.status || 400).json({ error: error.message || 'Failed to import from Google Drive.' });
+  }
+});
+
+// Google Sheets as a data source: paste a sheet link, pick a tab, import it as a table.
+// Importing the same tab again replaces the table, which is how you refresh the data.
+app.get('/api/google/sheets/tabs', authenticate, async (req, res) => {
+  try {
+    const spreadsheetId = parseSpreadsheetId(req.query.url);
+    if (!spreadsheetId) return res.status(400).json({ error: 'Paste a Google Sheets link or spreadsheet ID.' });
+    const info = await listSpreadsheetTabs(await googleAccessToken(req), spreadsheetId);
+    if (!info.tabs.length) return res.status(400).json({ error: 'This spreadsheet has no tabs.' });
+    res.json({ ok: true, spreadsheetId, ...info });
+  } catch (error) {
+    res.status(error.status || 400).json({ error: error.message || 'Failed to read the Google Sheet.' });
+  }
+});
+
+// Reads one tab of a spreadsheet and stores it as a table. Returns the import result plus the spreadsheet title.
+// Imports a public sheet (first tab) without any Google login.
+async function importPublicSheet(spreadsheetId) {
+  const { title, buffer } = await downloadPublicSheet(spreadsheetId);
+  const result = await importCsvToDatabase(database, `${title}.csv`, buffer);
+  return { ...result, title, tab: '', tabs: [] };
+}
+
+// A chosen tab needs the Drive connection. Without a tab, try the login-free public export first,
+// and fall back to the Drive connection only when the sheet is private and Drive is connected.
+async function importSheetAuto(req, spreadsheetId, tab) {
+  if (!tab) {
+    try {
+      return { mode: 'public', ...(await importPublicSheet(spreadsheetId)) };
+    } catch (publicError) {
+      if (!googleRefreshToken(req.user.id)) throw publicError;
+    }
+  }
+  return { mode: 'drive', ...(await importSheetTab(await googleAccessToken(req), spreadsheetId, tab || undefined)) };
+}
+
+// If no tab is given, the first tab of the spreadsheet is used.
+async function importSheetTab(accessToken, spreadsheetId, requestedTab) {
+  const info = await listSpreadsheetTabs(accessToken, spreadsheetId);
+  const tab = requestedTab || info.tabs[0];
+  if (!tab || !info.tabs.includes(tab)) throw Object.assign(new Error('That tab was not found in the spreadsheet.'), { status: 400 });
+  const { name, buffer } = await downloadSheetTab(accessToken, spreadsheetId, info.title, tab);
+  const result = await importCsvToDatabase(database, name, buffer);
+  return { ...result, title: info.title, tab, tabs: info.tabs };
+}
+
+app.post('/api/google/sheets/import', authenticate, async (req, res) => {
+  try {
+    const spreadsheetId = parseSpreadsheetId(req.body?.url);
+    const tab = typeof req.body?.tab === 'string' ? req.body.tab.trim() : '';
+    if (!spreadsheetId) return res.status(400).json({ error: 'Paste a Google Sheets link or spreadsheet ID.' });
+    if (!tab || tab.length > 200) return res.status(400).json({ error: 'Choose a tab to import.' });
+    const { title, ...result } = await importSheetTab(await googleAccessToken(req), spreadsheetId, tab);
+    res.json({ ok: true, ...result });
+  } catch (error) {
+    res.status(error.status || 400).json({ error: error.message || 'Failed to import the Google Sheet.' });
+  }
+});
+
+// Admin: the saved Google Sheet data source (uses the superuser's own Google Drive connection).
+app.get('/api/admin/google-sheet', authenticate, superuserOnly, (req, res) => {
+  res.json({ connected: Boolean(googleRefreshToken(req.user.id)), source: store.settings.googleSheet || null });
+});
+
+app.put('/api/admin/google-sheet', authenticate, superuserOnly, async (req, res) => {
+  try {
+    const spreadsheetId = parseSpreadsheetId(req.body?.url);
+    const tab = typeof req.body?.tab === 'string' ? req.body.tab.trim() : '';
+    if (!spreadsheetId) return res.status(400).json({ error: 'Enter the Google Sheet ID (or paste its link).' });
+    if (tab.length > 200) return res.status(400).json({ error: 'Invalid tab name.' });
+    const result = await importSheetAuto(req, spreadsheetId, tab);
+    store.settings.googleSheet = { spreadsheetId, mode: result.mode, tab: result.tab, tabs: result.tabs, title: result.title, table: result.table, rowCount: result.rowCount, lastImportedAt: new Date().toISOString() };
+    await saveStore();
+    res.json({ ok: true, source: store.settings.googleSheet, message: result.message });
+  } catch (error) {
+    res.status(error.status || 400).json({ error: error.message || 'Failed to import the Google Sheet.' });
+  }
+});
+
+// Test: checks the ID without importing. Public sheets need no login; private ones use the Drive connection.
+app.post('/api/admin/google-sheet/test', authenticate, superuserOnly, async (req, res) => {
+  const spreadsheetId = parseSpreadsheetId(req.body?.url);
+  if (!spreadsheetId) return res.status(400).json({ error: 'Enter the Google Sheet ID (or paste its link).' });
+  try {
+    const { title } = await downloadPublicSheet(spreadsheetId);
+    return res.json({ ok: true, mode: 'public', title, tabs: [] });
+  } catch (publicError) {
+    if (!googleRefreshToken(req.user.id)) return res.status(publicError.status || 400).json({ error: publicError.message });
+  }
+  try {
+    const info = await listSpreadsheetTabs(await googleAccessToken(req), spreadsheetId);
+    res.json({ ok: true, mode: 'drive', title: info.title, tabs: info.tabs });
+  } catch (error) {
+    res.status(error.status || 400).json({ error: error.message || 'Connection test failed.' });
+  }
+});
+
+app.post('/api/admin/google-sheet/refresh', authenticate, superuserOnly, async (req, res) => {
+  const saved = store.settings.googleSheet;
+  if (!saved) return res.status(400).json({ error: 'No Google Sheet is saved yet.' });
+  try {
+    const result = saved.mode === 'drive'
+      ? { mode: 'drive', ...(await importSheetTab(await googleAccessToken(req), saved.spreadsheetId, saved.tab)) }
+      : { mode: 'public', ...(await importPublicSheet(saved.spreadsheetId)) };
+    store.settings.googleSheet = { ...saved, mode: result.mode, tab: result.tab, tabs: result.tabs, title: result.title, table: result.table, rowCount: result.rowCount, lastImportedAt: new Date().toISOString() };
+    await saveStore();
+    res.json({ ok: true, source: store.settings.googleSheet, message: result.message });
+  } catch (error) {
+    res.status(error.status || 400).json({ error: error.message || 'Failed to refresh the Google Sheet.' });
   }
 });
 
