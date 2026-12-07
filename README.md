@@ -2,6 +2,27 @@
 
 A React/Vite analytics workspace prototype. It includes a responsive dashboard, interactive Recharts visualizations, a CSV uploader, automatic CSV summaries, a prompt-style analysis panel, and a data-source connection dialog.
 
+## Install on a Windows desktop
+
+Requirements: Windows 10 or 11 (64-bit), an internet connection for the first install, and the project's `.env.enc` file with its password (or be ready to create a new configuration). `.env` and `.env.enc` are not stored in git; copy them securely from the original PC.
+
+1. **Get the project.** Clone it, or copy the project folder from another PC:
+   ```bat
+   git clone https://github.com/drpasidth/insightful.git
+   cd insightful
+   ```
+2. **Add the encrypted settings (optional).** Copy `.env.enc` into the project folder, next to `setup-and-run.bat`.
+3. **Run the installer.** Double-click **`setup-and-run.bat`**. It will:
+   - install Node.js LTS with `winget` if Node.js 18+ is missing;
+   - restore `.env` from `.env.enc` (it asks for the password, 3 attempts) or create a new `.env` with random secrets;
+   - install packages, build the app, and add an auto-start shortcut to your Windows Startup folder.
+4. **Open the app.** The browser opens **http://localhost:3001**. Keep the console window open; closing it stops the app.
+5. **First-time admin sign-up.** On the login page, enter the one-time `ADMIN_SETUP_KEY` from `.env` and create the superuser account.
+
+After the first install, double-click **`run.bat`** to start the app again without reinstalling. To stop auto-start, delete `Insightful-Autorun.lnk` from the Startup folder (run `shell:startup` from the Windows Run dialog).
+
+For manual install, Docker, troubleshooting, and uninstall steps, see [docs/installation-guide.md](docs/installation-guide.md).
+
 ## Run locally
 
 ```bash
